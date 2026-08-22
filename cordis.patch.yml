@@ -1,0 +1,15 @@
+# 插件：web-search-session-follow
+# 按当前会话路由的模型 provider 选择搜索端点与凭据；无隐藏回退。
+# 安装后需在 profile patch 层把 id: web 的 searchProvider 覆盖为 session-follow。
+- insert:
+    - id: web-search-session-follow
+      name: dsh-web-search-session-follow
+      inject: [web]
+      config:
+        # 按 provider id 一行一条搜索路由；未列出的 provider 一律描述性报错（设计如此，无回退）。
+        routes:
+          deepseek-official:
+            baseURL: https://api.deepseek.com/anthropic/v1
+            apiKeyEnv: DEEPSEEK_API_KEY
+            model: deepseek-v4-flash
+        # model 缺省时跟随会话当前模型；apiVersion/maxTokens/maxUses 同内置默认。

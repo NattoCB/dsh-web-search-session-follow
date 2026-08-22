@@ -1,0 +1,17 @@
+{
+  "name": "dsh-web-search-session-follow",
+  "version": "0.1.0",
+  "description": "DSH web_search provider that follows the current session's routed model provider: per-provider search route table (endpoint + credential ref + model), no hidden fallback.",
+  "type": "module",
+  "main": "src/index.js",
+  "scripts": {
+    "test": "node --test"
+  },
+  "keywords": ["dsh", "dsh-plugin", "web-search"],
+  "license": "MIT",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}
