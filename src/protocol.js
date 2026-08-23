@@ -10,22 +10,36 @@ export const DEFAULT_API_KEY_ENV = "DEEPSEEK_API_KEY";
 export const DEFAULT_API_VERSION = "2023-06-01";
 export const DEFAULT_MAX_TOKENS = 4096;
 export const DEFAULT_MAX_USES = 5;
+/** OpenRouter serves search through its own dialect on OpenAI chat-completions. */
+export const PROTOCOL_ANTHROPIC = "anthropic-web-search";
+export const PROTOCOL_OPENROUTER = "openrouter-online";
+export const DEFAULT_OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1";
+export const DEFAULT_OPENROUTER_API_KEY_ENV = "OPENROUTER_API_KEY";
 
 /**
  * Normalize one route entry from config into fully-defaulted options.
- * @param {object|undefined} route config route entry
- * @returns {{baseURL: string, apiKeyEnv: string, model?: string, apiKey?: string,
- *            apiVersion: string, maxTokens: number, maxUses: number}}
+ * @param {object|undefined} route config route entry; `protocol` picks the wire
+ *        dialect ("anthropic-web-search" | "openrouter-online")
+ * @returns {{protocol: string, baseURL: string, apiKeyEnv: string, model?: string,
+ *            apiKey?: string, apiVersion: string, maxTokens: number,
+ *            maxUses: number, maxResults: number}}
  */
 export function normalizeRoute(route = {}) {
+	const protocol = route.protocol ?? PROTOCOL_ANTHROPIC;
+	if (protocol !== PROTOCOL_ANTHROPIC && protocol !== PROTOCOL_OPENROUTER) {
+		throw new Error(`session-follow: 未知路由协议 "${protocol}"（支持 ${PROTOCOL_ANTHROPIC} / ${PROTOCOL_OPENROUTER}）`);
+	}
+	const isOpenRouter = protocol === PROTOCOL_OPENROUTER;
 	return {
-		baseURL: route.baseURL ?? DEFAULT_BASE_URL,
-		apiKeyEnv: route.apiKeyEnv ?? DEFAULT_API_KEY_ENV,
+		protocol,
+		baseURL: route.baseURL ?? (isOpenRouter ? DEFAULT_OPENROUTER_BASE_URL : DEFAULT_BASE_URL),
+		apiKeyEnv: route.apiKeyEnv ?? (isOpenRouter ? DEFAULT_OPENROUTER_API_KEY_ENV : DEFAULT_API_KEY_ENV),
 		...(route.model != null && route.model !== "" ? { model: route.model } : {}),
 		...(route.apiKey != null && route.apiKey !== "" ? { apiKey: route.apiKey } : {}),
 		apiVersion: route.apiVersion ?? DEFAULT_API_VERSION,
-		maxTokens: Number.isInteger(route.maxTokens) && route.maxTokens > 0 ? route.maxTokens : DEFAULT_MAX_TOKENS,
-		maxUses: Number.isInteger(route.maxUses) && route.maxUses > 0 ? route.maxUses : DEFAULT_MAX_USES
+		maxTokens: Number.isInteger(route.maxTokens) && route.maxTokens > 0 ? route.maxTokens : (isOpenRouter ? 1024 : DEFAULT_MAX_TOKENS),
+		maxUses: Number.isInteger(route.maxUses) && route.maxUses > 0 ? route.maxUses : DEFAULT_MAX_USES,
+		maxResults: Number.isInteger(route.maxResults) && route.maxResults > 0 ? route.maxResults : (isOpenRouter ? 5 : DEFAULT_MAX_USES)
 	};
 }
 
@@ -91,6 +105,20 @@ export function buildBody(model, query, options) {
 	};
 }
 
+/**
+ * Build the OpenRouter web-plugin request body (chat-completions dialect).
+ * The server-side `web` plugin runs before the model call and attaches
+ * `url_citation` annotations to the reply — no `:online` suffix needed.
+ */
+export function buildOpenRouterBody(model, query, options) {
+	return {
+		model,
+		max_tokens: options.maxTokens,
+		messages: [{ role: "user", content: `Perform a web search for the query: ${query}. Answer briefly and cite the sources you used.` }],
+		plugins: [{ id: "web", max_results: options.maxResults }]
+	};
+}
+
 /** url → cited_text map from text blocks' citations (first occurrence wins). */
 function citationSnippets(blocks) {
 	const map = new Map();
@@ -142,4 +170,32 @@ export function errorDetail(bodyText) {
 	} catch {
 		return bodyText.slice(0, 200);
 	}
+}
+
+/**
+ * Map an OpenRouter chat-completions response (web plugin) to the seam's
+ * normalized search result. Sources come from the reply's `url_citation`
+ * annotations; dedupe by url. Throws when no annotation came back — absence
+ * of citations means search did not run (or found nothing citable).
+ */
+export function mapOpenRouterResponse(response) {
+	const message = response.choices?.[0]?.message;
+	const annotations = Array.isArray(message?.annotations) ? message.annotations : [];
+	if (annotations.length === 0) {
+		throw new Error("session-follow: OpenRouter 响应没有 url_citation 注释——web 插件可能未生效（检查模型是否支持 plugins 与路由配置）");
+	}
+	const seen = new Set();
+	const sources = [];
+	for (const ann of annotations) {
+		const cite = ann?.url_citation;
+		const url = typeof cite?.url === "string" ? cite.url : "";
+		if (ann.type !== "url_citation" || url.length === 0 || seen.has(url)) continue;
+		seen.add(url);
+		sources.push({
+			url,
+			...(cite.title != null && cite.title.length > 0 ? { title: cite.title } : {}),
+			...(cite.content != null && cite.content.length > 0 ? { snippet: cite.content } : {})
+		});
+	}
+	return { sources, truncated: false };
 }

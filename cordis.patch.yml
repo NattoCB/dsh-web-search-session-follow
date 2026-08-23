@@ -7,9 +7,18 @@
       inject: [web]
       config:
         # 按 provider id 一行一条搜索路由；未列出的 provider 一律描述性报错（设计如此，无回退）。
+        # protocol 二选一：
+        #   anthropic-web-search（默认）— Anthropic Messages + web_search_20250305 server tool
+        #   openrouter-online          — OpenRouter chat/completions + 服务端 web 插件（url_citation 注释）
         routes:
           deepseek-official:
             baseURL: https://api.deepseek.com/anthropic/v1
             apiKeyEnv: DEEPSEEK_API_KEY
             model: deepseek-v4-flash
+          openrouter:
+            protocol: openrouter-online
+            apiKeyEnv: OPENROUTER_API_KEY
+            # model 缺省跟随会话模型（2026-08-23 实测 stealth/ox-alpha 可用）；
+            # 每次搜索 = 一轮带服务端搜索结果的完整 LLM 调用，按 OpenRouter 计费。
+            maxResults: 5
         # model 缺省时跟随会话当前模型；apiVersion/maxTokens/maxUses 同内置默认。

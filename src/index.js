@@ -1,6 +1,8 @@
 import {
 	buildBody,
+	buildOpenRouterBody,
 	errorDetail,
+	mapOpenRouterResponse,
 	mapResponse,
 	resolveKey,
 	routeFor
@@ -57,12 +59,17 @@ export function apply(ctx, config = {}) {
 				);
 			}
 
-			const model = picked.route.model ?? picked.sessionModel ?? "deepseek-v4-flash";
-			const endpoint = `${picked.route.baseURL}/messages`;
-			const body = buildBody(model, request.query, picked.route);
+			const isOpenRouter = picked.route.protocol === "openrouter-online";
+			const model = picked.route.model ?? picked.sessionModel ?? (isOpenRouter ? undefined : "deepseek-v4-flash");
+			if (model === undefined) {
+				throw new Error(`session-follow: 会话没有可用的模型名，且路由 "${picked.provider}" 未配置 model——openrouter-online 协议必须知道模型`);
+			}
+			const endpoint = isOpenRouter ? `${picked.route.baseURL}/chat/completions` : `${picked.route.baseURL}/messages`;
+			const body = isOpenRouter ? buildOpenRouterBody(model, request.query, picked.route) : buildBody(model, request.query, picked.route);
 			try {
 				agent?.session?.append?.("web/session-follow-search-request", {
 					provider: picked.provider,
+					protocol: picked.route.protocol,
 					model,
 					endpoint,
 					apiKeyEnv: picked.route.apiKeyEnv,
@@ -72,17 +79,25 @@ export function apply(ctx, config = {}) {
 				// recording is best-effort; never block the search on session append
 			}
 
+			const headers = isOpenRouter
+				? {
+						authorization: `Bearer ${apiKey}`,
+						"content-type": "application/json",
+						accept: "application/json",
+						"user-agent": USER_AGENT
+					}
+				: {
+						"x-api-key": apiKey,
+						authorization: `Bearer ${apiKey}`,
+						"anthropic-version": picked.route.apiVersion,
+						"content-type": "application/json",
+						accept: "application/json",
+						"user-agent": USER_AGENT
+					};
 			const response = await fetch(endpoint, {
 				method: "POST",
 				redirect: "error",
-				headers: {
-					"x-api-key": apiKey,
-					authorization: `Bearer ${apiKey}`,
-					"anthropic-version": picked.route.apiVersion,
-					"content-type": "application/json",
-					accept: "application/json",
-					"user-agent": USER_AGENT
-				},
+				headers,
 				body: JSON.stringify(body),
 				...(signal !== undefined ? { signal } : {})
 			});
@@ -97,7 +112,8 @@ export function apply(ctx, config = {}) {
 					`session-follow: 搜索端点 HTTP ${response.status}（路由 ${picked.provider} → ${endpoint}）：${errorDetail(text)}`
 				);
 			}
-			return mapResponse(await response.json());
+			const parsed = await response.json();
+			return isOpenRouter ? mapOpenRouterResponse(parsed) : mapResponse(parsed);
 		}
 	});
 }

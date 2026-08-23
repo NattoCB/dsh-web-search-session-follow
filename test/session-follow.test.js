@@ -3,7 +3,9 @@ import assert from "node:assert/strict";
 
 import {
 	buildBody,
+	buildOpenRouterBody,
 	errorDetail,
+	mapOpenRouterResponse,
 	mapResponse,
 	normalizeRoute,
 	resolveKey,
@@ -162,4 +164,63 @@ test("end-to-end search: unlisted routed provider throws descriptive error befor
 		() => registered[0].search({ query: "q" }),
 		/workbuddy.*没有配置搜索路由/s
 	);
+});
+
+test("normalizeRoute openrouter defaults differ from anthropic", () => {
+	const r = normalizeRoute({ protocol: "openrouter-online" });
+	assert.equal(r.protocol, "openrouter-online");
+	assert.equal(r.baseURL, "https://openrouter.ai/api/v1");
+	assert.equal(r.apiKeyEnv, "OPENROUTER_API_KEY");
+	assert.equal(r.maxResults, 5);
+	assert.equal(r.maxTokens, 1024);
+	assert.throws(() => normalizeRoute({ protocol: "bogus" }), /未知路由协议/);
+});
+
+test("buildOpenRouterBody uses web plugin without :online suffix", () => {
+	const body = buildOpenRouterBody("stealth/ox-alpha", "q", { maxTokens: 512, maxResults: 3 });
+	assert.equal(body.model, "stealth/ox-alpha");
+	assert.deepEqual(body.plugins, [{ id: "web", max_results: 3 }]);
+	assert.equal(body.max_tokens, 512);
+});
+
+test("mapOpenRouterResponse maps url_citation annotations with dedupe", () => {
+	const out = mapOpenRouterResponse({
+		choices: [{ message: { annotations: [
+			{ type: "url_citation", url_citation: { url: "https://a/", title: "A", content: "sa" } },
+			{ type: "url_citation", url_citation: { url: "https://a/", title: "dup" } },
+			{ type: "url_citation", url_citation: { url: "" } },
+			{ type: "other", url_citation: { url: "https://x/" } }
+		] } }]
+	});
+	assert.deepEqual(out.sources, [{ url: "https://a/", title: "A", snippet: "sa" }]);
+	assert.throws(() => mapOpenRouterResponse({ choices: [{ message: {} }] }), /url_citation/);
+});
+
+test("end-to-end openrouter search: chat/completions + bearer-only auth + annotations mapped", async () => {
+	const { ctx, registered } = makeCtx({
+		routed: { provider: "openrouter", model: "stealth/ox-alpha" },
+		credentialValue: "sk-or-test"
+	});
+	let captured;
+	globalThis.fetch = async (url, init) => {
+		captured = { url, init };
+		return new Response(JSON.stringify({
+			choices: [{ message: { annotations: [
+				{ type: "url_citation", url_citation: { url: "https://ok.example/", title: "OK", content: "snip" } }
+			] } }]
+		}), { status: 200 });
+	};
+	try {
+		apply(ctx, { routes: { openrouter: { protocol: "openrouter-online" } } });
+		const out = await registered[0].search({ query: "deepseek harness" });
+		assert.deepEqual(out.sources.map((s) => s.url), ["https://ok.example/"]);
+		assert.equal(captured.url, "https://openrouter.ai/api/v1/chat/completions");
+		assert.equal(captured.init.headers.authorization, "Bearer sk-or-test");
+		assert.equal("x-api-key" in captured.init.headers, false);
+		const body = JSON.parse(captured.init.body);
+		assert.equal(body.model, "stealth/ox-alpha");
+		assert.deepEqual(body.plugins, [{ id: "web", max_results: 5 }]);
+	} finally {
+		globalThis.fetch = REAL_FETCH;
+	}
 });

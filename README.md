@@ -39,15 +39,25 @@ config:
       baseURL: https://api.deepseek.com/anthropic/v1
       apiKeyEnv: DEEPSEEK_API_KEY
       model: deepseek-v4-flash   # 缺省跟随会话模型
-    # <你的网关 provider id>:
+    openrouter:
+      protocol: openrouter-online   # OpenRouter 自己的搜索方言
+      apiKeyEnv: OPENROUTER_API_KEY # model 缺省跟随会话模型
+      maxResults: 5
+    # <其他网关 provider id>:
     #   baseURL: https://<支持 anthropic messages + web_search 的端点>/v1
     #   apiKeyEnv: <该网关的凭据名>
 ```
+
+两种协议方言：
+- `anthropic-web-search`（默认）：Anthropic Messages + server-side `web_search_20250305`；
+- `openrouter-online`：OpenAI chat/completions + OpenRouter 服务端 web 插件，来源从回复的
+  `url_citation` annotations 解析（2026-08-23 用 stealth/ox-alpha + OPENROUTER_API_KEY 实测通过；
+  每次搜索 = 一轮带搜索结果的完整 LLM 调用，按 OpenRouter 计费）。
 
 每次调用会话 JSONL 会记录 `web/session-follow-search-request` 事件（不含密钥），便于审计实际打到了哪个端点。
 
 ## 测试
 
 ```sh
-npm test   # node --test，13 例：路由决策 / 凭据解析序 / 响应映射 / 端到端 fetch
+npm test   # node --test，17 例：路由决策 / 凭据解析序 / 响应映射 / 端到端 fetch
 ```
