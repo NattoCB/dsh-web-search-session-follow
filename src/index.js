@@ -4,6 +4,7 @@ import {
 	errorDetail,
 	mapOpenRouterResponse,
 	mapResponse,
+	normalizeRoute,
 	resolveKey,
 	routeFor
 } from "./protocol.js";
@@ -28,10 +29,19 @@ const USER_AGENT = "dsh-web-search-session-follow/0.1.0";
  * a descriptive error (by explicit design decision).
  *
  * @param {object} ctx cordis plugin context (`ctx.web`, `ctx.get('agents')`, `ctx.get('credentials')`)
- * @param {{routes?: Record<string, object>}} config from cordis.patch.yml insert
+ * @param {{routes?: Record<string, object>, fallback?: "official"|"none"}} config
+ *        from cordis.patch.yml insert; `fallback` defaults to `"official"` — a
+ *        session routed to an unlisted (or unsupported-dialect) provider is
+ *        served by the built-in official DeepSeek search route instead, with
+ *        the whole chain explained in any resulting error.
  */
 export function apply(ctx, config = {}) {
 	const routes = config.routes ?? {};
+	/** Built-in official route (same defaults as @deepseek-ai/dsh-web-search-deepseek). */
+	const officialFallbackRoute = normalizeRoute({});
+	/** `fallback: "official"`（默认）| `"none"` — miss 时回退官方方案还是保持报错。 */
+	const fallbackEnabled = config.fallback !== "none";
+
 	ctx.web.registerSearchProvider({
 		id: PROVIDER_ID,
 		available() {
@@ -47,73 +57,97 @@ export function apply(ctx, config = {}) {
 				routedHeader = undefined;
 			}
 			const picked = routeFor(routedHeader, routes);
-			if (!picked.ok) throw new Error(picked.reason);
 
-			const credentials = ctx.get("credentials");
-			const apiKey = await resolveKey(picked.route, credentials);
-			if (apiKey === undefined) {
-				throw new Error(
-					`session-follow: 路由 "${picked.provider}" 的搜索凭据不可用：` +
-						`credentials 服务中没有 "${picked.route.apiKeyEnv}"，环境变量也未设置。` +
-						`请通过 Models 页/credentials 存储，或在路由里写死 apiKey。`
-				);
+			let route;
+			let providerLabel;
+			let sessionModel;
+			let fallbackNote;
+			if (picked.ok) {
+				route = picked.route;
+				providerLabel = picked.provider;
+				sessionModel = picked.sessionModel;
+			} else if (fallbackEnabled) {
+				route = officialFallbackRoute;
+				providerLabel = "builtin-deepseek-official";
+				fallbackNote = `${picked.reason}；已自动回退内置官方方案（Anthropic Messages + web_search_20250305）`;
+			} else {
+				throw new Error(`session-follow: ${picked.reason}。当前配置 fallback:"none"，不回退；可在插件 routes 中为该 provider 指路或删掉该配置恢复默认回退`);
 			}
 
-			const isOpenRouter = picked.route.protocol === "openrouter-online";
-			const model = picked.route.model ?? picked.sessionModel ?? (isOpenRouter ? undefined : "deepseek-v4-flash");
-			if (model === undefined) {
-				throw new Error(`session-follow: 会话没有可用的模型名，且路由 "${picked.provider}" 未配置 model——openrouter-online 协议必须知道模型`);
-			}
-			const endpoint = isOpenRouter ? `${picked.route.baseURL}/chat/completions` : `${picked.route.baseURL}/messages`;
-			const body = isOpenRouter ? buildOpenRouterBody(model, request.query, picked.route) : buildBody(model, request.query, picked.route);
-			try {
-				agent?.session?.append?.("web/session-follow-search-request", {
-					provider: picked.provider,
-					protocol: picked.route.protocol,
-					model,
-					endpoint,
-					apiKeyEnv: picked.route.apiKeyEnv,
-					query: request.query
-				});
-			} catch {
-				// recording is best-effort; never block the search on session append
-			}
-
-			const headers = isOpenRouter
-				? {
-						authorization: `Bearer ${apiKey}`,
-						"content-type": "application/json",
-						accept: "application/json",
-						"user-agent": USER_AGENT
-					}
-				: {
-						"x-api-key": apiKey,
-						authorization: `Bearer ${apiKey}`,
-						"anthropic-version": picked.route.apiVersion,
-						"content-type": "application/json",
-						accept: "application/json",
-						"user-agent": USER_AGENT
-					};
-			const response = await fetch(endpoint, {
-				method: "POST",
-				redirect: "error",
-				headers,
-				body: JSON.stringify(body),
-				...(signal !== undefined ? { signal } : {})
-			});
-			if (!response.ok) {
-				let text = "";
-				try {
-					text = await response.text();
-				} catch {
-					text = "";
+			const runSearch = async () => {
+				const credentials = ctx.get("credentials");
+				const apiKey = await resolveKey(route, credentials);
+				if (apiKey === undefined) {
+					throw new Error(
+						`路由 "${providerLabel}" 的搜索凭据不可用：` +
+							`credentials 服务中没有 "${route.apiKeyEnv}"，环境变量也未设置。` +
+							`请通过 Models 页/credentials 存储，或在路由里写死 apiKey。`
+					);
 				}
-				throw new Error(
-					`session-follow: 搜索端点 HTTP ${response.status}（路由 ${picked.provider} → ${endpoint}）：${errorDetail(text)}`
-				);
+
+				const isOpenRouter = route.protocol === "openrouter-online";
+				const model = route.model ?? sessionModel ?? (isOpenRouter ? undefined : "deepseek-v4-flash");
+				if (model === undefined) {
+					throw new Error(`会话没有可用的模型名，且路由 "${providerLabel}" 未配置 model——openrouter-online 协议必须知道模型`);
+				}
+				const endpoint = isOpenRouter ? `${route.baseURL}/chat/completions` : `${route.baseURL}/messages`;
+				const body = isOpenRouter ? buildOpenRouterBody(model, request.query, route) : buildBody(model, request.query, route);
+				try {
+					agent?.session?.append?.("web/session-follow-search-request", {
+						provider: providerLabel,
+						protocol: route.protocol,
+						model,
+						endpoint,
+						apiKeyEnv: route.apiKeyEnv,
+						query: request.query,
+						fallback: fallbackNote ?? false
+					});
+				} catch {
+					// recording is best-effort; never block the search on session append
+				}
+
+				const headers = isOpenRouter
+					? {
+							authorization: `Bearer ${apiKey}`,
+							"content-type": "application/json",
+							accept: "application/json",
+							"user-agent": USER_AGENT
+						}
+					: {
+							"x-api-key": apiKey,
+							authorization: `Bearer ${apiKey}`,
+							"anthropic-version": route.apiVersion,
+							"content-type": "application/json",
+							accept: "application/json",
+							"user-agent": USER_AGENT
+						};
+				const response = await fetch(endpoint, {
+					method: "POST",
+					redirect: "error",
+					headers,
+					body: JSON.stringify(body),
+					...(signal !== undefined ? { signal } : {})
+				});
+				if (!response.ok) {
+					let text = "";
+					try {
+						text = await response.text();
+					} catch {
+						text = "";
+					}
+					throw new Error(`搜索端点 HTTP ${response.status}（${endpoint}）：${errorDetail(text)}`);
+				}
+				const parsed = await response.json();
+				return isOpenRouter ? mapOpenRouterResponse(parsed) : mapResponse(parsed);
+			};
+
+			try {
+				return await runSearch();
+			} catch (error) {
+				if (!fallbackNote) throw error;
+				const detail = error instanceof Error ? error.message : String(error);
+				throw new Error(`session-follow: ${fallbackNote}，但回退也失败：${detail}`);
 			}
-			const parsed = await response.json();
-			return isOpenRouter ? mapOpenRouterResponse(parsed) : mapResponse(parsed);
 		}
 	});
 }

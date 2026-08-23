@@ -40,12 +40,18 @@ test("routeFor resolves a listed provider", () => {
 	assert.equal(picked.route.apiKeyEnv, "DEEPSEEK_API_KEY");
 });
 
-test("routeFor rejects an unlisted provider with actionable message", () => {
-	const picked = routeFor({ provider: "workbuddy", model: "hy3" }, { "deepseek-official": {} });
+test("routeFor reports an unlisted provider with actionable message", () => {
+	const picked = routeFor({ provider: "gateway-x", model: "m-1" }, { "deepseek-official": {} });
 	assert.equal(picked.ok, false);
-	assert.match(picked.reason, /workbuddy/);
+	assert.match(picked.reason, /gateway-x/);
 	assert.match(picked.reason, /deepseek-official/);
-	assert.match(picked.reason, /无回退/);
+	assert.match(picked.reason, /没有配置搜索路由/);
+});
+
+test("routeFor reports an unsupported dialect instead of throwing", () => {
+	const picked = routeFor({ provider: "gateway-y", model: "m-1" }, { "gateway-y": { protocol: "bogus" } });
+	assert.equal(picked.ok, false);
+	assert.match(picked.reason, /方言配置不被支持/);
 });
 
 test("routeFor rejects agentless calls", () => {
@@ -103,7 +109,7 @@ test("errorDetail extracts known gateway shapes", () => {
 	assert.equal(errorDetail("not json at all"), "not json at all");
 });
 
-function makeCtx({ routed, credentialValue, fetchImpl }) {
+function makeCtx({ routed, credentialValue }) {
 	const registered = [];
 	const ctx = {
 		web: { registerSearchProvider: (p) => registered.push(p) },
@@ -157,13 +163,57 @@ test("end-to-end search: follows routed provider route, sends key, maps sources"
 	}
 });
 
-test("end-to-end search: unlisted routed provider throws descriptive error before any fetch", async () => {
-	const { ctx, registered } = makeCtx({ routed: { provider: "workbuddy", model: "hy3" }, credentialValue: "k" });
-	apply(ctx, { routes: { "deepseek-official": {} } });
-	await assert.rejects(
-		() => registered[0].search({ query: "q" }),
-		/workbuddy.*没有配置搜索路由/s
-	);
+test("fallback default: unlisted provider is served by built-in official route", async () => {
+	const { ctx, registered } = makeCtx({ routed: { provider: "gateway-x", model: "m-1" }, credentialValue: "sk-official" });
+	let captured;
+	globalThis.fetch = async (url, init) => {
+		captured = { url, init };
+		return new Response(JSON.stringify({
+			content: [{ type: "web_search_tool_result", content: [{ type: "web_search_result", url: "https://official.example/" }] }]
+		}), { status: 200 });
+	};
+	try {
+		apply(ctx, { routes: { "deepseek-official": {} } }); // fallback defaults to "official"
+		const out = await registered[0].search({ query: "q" });
+		assert.deepEqual(out.sources.map((s) => s.url), ["https://official.example/"]);
+		assert.equal(captured.url, "https://api.deepseek.com/anthropic/v1/messages");
+		assert.equal(captured.init.headers["x-api-key"], "sk-official");
+	} finally {
+		globalThis.fetch = REAL_FETCH;
+	}
+});
+
+test("fallback chain failure explains both hops in one error", async () => {
+	const { ctx, registered } = makeCtx({ routed: { provider: "gateway-x", model: "m-1" }, credentialValue: "bad-key" });
+	globalThis.fetch = async () => new Response(JSON.stringify({ error: { message: "Authentication Fails" } }), { status: 401 });
+	try {
+		apply(ctx, { routes: { "deepseek-official": {} } });
+		await assert.rejects(
+			() => registered[0].search({ query: "q" }),
+			/gateway-x.*已自动回退内置官方方案.*但回退也失败.*HTTP 401.*Authentication Fails/s
+		);
+	} finally {
+		globalThis.fetch = REAL_FETCH;
+	}
+});
+
+test("fallback 'none' keeps the descriptive no-fallback error before any fetch", async () => {
+	const { ctx, registered } = makeCtx({ routed: { provider: "gateway-x", model: "m-1" }, credentialValue: "k" });
+	let fetched = false;
+	globalThis.fetch = async () => {
+		fetched = true;
+		throw new Error("must not be called");
+	};
+	try {
+		apply(ctx, { routes: { "deepseek-official": {} }, fallback: "none" });
+		await assert.rejects(
+			() => registered[0].search({ query: "q" }),
+			/gateway-x.*没有配置搜索路由.*不回退/s
+		);
+		assert.equal(fetched, false);
+	} finally {
+		globalThis.fetch = REAL_FETCH;
+	}
 });
 
 test("normalizeRoute openrouter defaults differ from anthropic", () => {
@@ -177,8 +227,8 @@ test("normalizeRoute openrouter defaults differ from anthropic", () => {
 });
 
 test("buildOpenRouterBody uses web plugin without :online suffix", () => {
-	const body = buildOpenRouterBody("stealth/ox-alpha", "q", { maxTokens: 512, maxResults: 3 });
-	assert.equal(body.model, "stealth/ox-alpha");
+	const body = buildOpenRouterBody("test-model", "q", { maxTokens: 512, maxResults: 3 });
+	assert.equal(body.model, "test-model");
 	assert.deepEqual(body.plugins, [{ id: "web", max_results: 3 }]);
 	assert.equal(body.max_tokens, 512);
 });
@@ -198,7 +248,7 @@ test("mapOpenRouterResponse maps url_citation annotations with dedupe", () => {
 
 test("end-to-end openrouter search: chat/completions + bearer-only auth + annotations mapped", async () => {
 	const { ctx, registered } = makeCtx({
-		routed: { provider: "openrouter", model: "stealth/ox-alpha" },
+		routed: { provider: "openrouter", model: "test-model" },
 		credentialValue: "sk-or-test"
 	});
 	let captured;
@@ -218,7 +268,7 @@ test("end-to-end openrouter search: chat/completions + bearer-only auth + annota
 		assert.equal(captured.init.headers.authorization, "Bearer sk-or-test");
 		assert.equal("x-api-key" in captured.init.headers, false);
 		const body = JSON.parse(captured.init.body);
-		assert.equal(body.model, "stealth/ox-alpha");
+		assert.equal(body.model, "test-model");
 		assert.deepEqual(body.plugins, [{ id: "web", max_results: 5 }]);
 	} finally {
 		globalThis.fetch = REAL_FETCH;

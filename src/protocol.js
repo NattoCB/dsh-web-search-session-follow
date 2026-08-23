@@ -45,18 +45,20 @@ export function normalizeRoute(route = {}) {
 
 /**
  * Resolve which route serves this call from the session's routed provider.
+ * Never throws for a miss: the caller decides between falling back to the
+ * built-in official route and surfacing `reason` (fallback mode "none").
  * @param {{provider?: unknown, model?: unknown}|undefined} routed value of
  *        `agent.session.requestHeader()?.config`
  * @param {Record<string, object>} routes config route table keyed by provider id
  * @returns {{ok: true, provider: string, sessionModel?: string, route: object}
- *          |{ok: false, reason: string}}
+ *          |{ok: false, provider?: string, reason: string}}
  */
 export function routeFor(routed, routes) {
 	const provider = typeof routed?.provider === "string" ? routed.provider : undefined;
 	if (provider === undefined) {
 		return {
 			ok: false,
-			reason: "session-follow: 本次调用不在模型会话内（读不到会话路由的 provider/model），无法按会话凭据搜索"
+			reason: "本次调用不在模型会话内（读不到会话路由的 provider/model）"
 		};
 	}
 	const raw = routes?.[provider];
@@ -64,15 +66,24 @@ export function routeFor(routed, routes) {
 		const known = Object.keys(routes ?? {}).join(", ") || "(空)";
 		return {
 			ok: false,
+			provider,
 			reason:
-				`session-follow: 会话路由 "${provider}" 没有配置搜索路由。` +
-				`该 provider 的网关若不支持搜索协议（Anthropic Messages + web_search_20250305），` +
-				`无法仅靠换 key 修复；请在 cordis.patch.yml 的 routes 中为其指向支持搜索的端点，` +
-				`或将会话切到已配置路由的 provider（当前已配置：${known}）。本插件设计为无回退。`
+				`会话路由 "${provider}" 没有配置搜索路由（当前已配置：${known}）。` +
+				`若该网关不支持任何已实现方言，仅换 key 无法修复，需在 routes 中为其指路。`
+		};
+	}
+	let route;
+	try {
+		route = normalizeRoute(raw);
+	} catch (error) {
+		return {
+			ok: false,
+			provider,
+			reason: `会话路由 "${provider}" 的方言配置不被支持：${error instanceof Error ? error.message : String(error)}`
 		};
 	}
 	const sessionModel = typeof routed?.model === "string" && routed.model !== "" ? routed.model : undefined;
-	return { ok: true, provider, ...(sessionModel !== undefined ? { sessionModel } : {}), route: normalizeRoute(raw) };
+	return { ok: true, provider, ...(sessionModel !== undefined ? { sessionModel } : {}), route };
 }
 
 /**

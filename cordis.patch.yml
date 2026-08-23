@@ -1,12 +1,15 @@
 # 插件：web-search-session-follow
-# 按当前会话路由的模型 provider 选择搜索端点与凭据；无隐藏回退。
+# 按当前会话路由的模型 provider 选择搜索端点与凭据；
+# 未配置的 provider 默认回退内置官方方案（可配 fallback: none 关闭）。
 # 安装后需在 profile patch 层把 id: web 的 searchProvider 覆盖为 session-follow。
 - insert:
     - id: web-search-session-follow
       name: dsh-web-search-session-follow
       inject: [web]
       config:
-        # 按 provider id 一行一条搜索路由；未列出的 provider 一律描述性报错（设计如此，无回退）。
+        # 回退策略：official（默认，未列出/方言不支持的 provider 回退内置官方方案）| none（保持报错）
+        fallback: official
+        # 按 provider id 一行一条搜索路由。
         # protocol 二选一：
         #   anthropic-web-search（默认）— Anthropic Messages + web_search_20250305 server tool
         #   openrouter-online          — OpenRouter chat/completions + 服务端 web 插件（url_citation 注释）
@@ -18,7 +21,7 @@
           openrouter:
             protocol: openrouter-online
             apiKeyEnv: OPENROUTER_API_KEY
-            # model 缺省跟随会话模型（2026-08-23 实测 stealth/ox-alpha 可用）；
-            # 每次搜索 = 一轮带服务端搜索结果的完整 LLM 调用，按 OpenRouter 计费。
+            # model 缺省跟随会话当前模型；每次搜索 = 一轮带服务端搜索结果的完整 LLM 调用，
+            # 按 OpenRouter 计费。maxResults 控制注入的搜索结果条数。
             maxResults: 5
         # model 缺省时跟随会话当前模型；apiVersion/maxTokens/maxUses 同内置默认。
