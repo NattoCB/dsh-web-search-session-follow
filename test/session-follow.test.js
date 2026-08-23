@@ -1,5 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, existsSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import {
 	buildBody,
@@ -12,6 +15,9 @@ import {
 	routeFor
 } from "../src/protocol.js";
 import { apply, name, inject } from "../src/index.js";
+
+// All searches in this suite must audit into a throwaway dir, never the real ~/.dsh.
+process.env.DSH_HOME = mkdtempSync(join(tmpdir(), "sfs-test-"));
 
 test("normalizeRoute applies defaults", () => {
 	const r = normalizeRoute(undefined);
@@ -158,6 +164,48 @@ test("end-to-end search: follows routed provider route, sends key, maps sources"
 		assert.equal(captured.init.headers["x-api-key"], "sk-test");
 		const body = JSON.parse(captured.init.body);
 		assert.equal(body.model, "deepseek-v4-pro"); // falls back to session model
+		// audit lands in the local JSONL file with the documented fields (no secrets)
+		const auditPath = join(process.env.DSH_HOME, "web-search-session-follow", "audit.jsonl");
+		assert.equal(existsSync(auditPath), true);
+		const line = JSON.parse(readFileSync(auditPath, "utf8").trimEnd().split("\n").pop());
+		assert.equal(line.provider, "deepseek-official");
+		assert.equal(line.protocol, "anthropic-web-search");
+		assert.equal(line.model, "deepseek-v4-pro");
+		assert.equal(line.endpoint, "https://api.deepseek.com/anthropic/v1/messages");
+		assert.equal(line.apiKeyEnv, "DEEPSEEK_API_KEY");
+		assert.equal(line.query, "hello world");
+		assert.equal(line.fallback, false);
+		assert.equal("apiKey" in line, false);
+	} finally {
+		globalThis.fetch = REAL_FETCH;
+	}
+});
+
+test("search never writes session events (log-poison regression)", async () => {
+	let appends = 0;
+	const registered = [];
+	const ctx = {
+		web: { registerSearchProvider: (p) => registered.push(p) },
+		services: new Map([
+			["agents", {
+				currentInitiator: () => ({
+					session: {
+						requestHeader: () => ({ config: { provider: "deepseek-official", model: "m" } }),
+						append: () => { appends += 1; }
+					}
+				})
+			}],
+			["credentials", { resolve: async () => ({ value: "k" }) }]
+		]),
+		get: (id) => ctx.services.get(id)
+	};
+	globalThis.fetch = async () => new Response(JSON.stringify({
+		content: [{ type: "web_search_tool_result", content: [{ type: "web_search_result", url: "https://x.example/" }] }]
+	}), { status: 200 });
+	try {
+		apply(ctx, { routes: { "deepseek-official": {} } });
+		await registered[0].search({ query: "q" });
+		assert.equal(appends, 0);
 	} finally {
 		globalThis.fetch = REAL_FETCH;
 	}

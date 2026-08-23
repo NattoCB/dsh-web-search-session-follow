@@ -28,7 +28,21 @@
 | **官方方案回退** | 未配置或方言不支持的 provider 自动走内置官方路由（同 `@deepseek-ai/dsh-web-search-deepseek` 默认值）；回退失败时错误信息同时说明两跳；`fallback: none` 可关闭 |
 | **凭据分平面** | 解析顺序与内置一致：字面 `apiKey` → credentials 服务（`apiKeyEnv` 引用）→ 环境变量；聊天 key 与搜索 key 各管各的 |
 | **模型跟随** | 路由未指定 `model` 时使用会话当前模型（openrouter 方言）或内置默认（anthropic 方言） |
-| **调用审计** | 每次搜索向会话 JSONL 追加 `web/session-follow-search-request` 事件（含 provider/endpoint/fallback 标记，不含密钥） |
+| **调用审计** | 每次搜索追加一行 JSON 到 `<DSH_HOME>/web-search-session-follow/audit.jsonl`（provider/endpoint/fallback/query 标记，不含密钥）。**不写会话日志**，原因见「会话日志安全」 |
+
+## 会话日志安全
+
+**本插件绝不向会话日志写自定义事件类型。** Harness 核心对事件类型采取白名单制
+（`@deepseek-ai/dsh-session` 的 `KNOWN_SESSION_EVENT_TYPES`），且 `Session.append`
+不支持把事件标记为 `ignorable`。写入白名单之外的自定义类型后：会话在内存中一切正常，
+但任何冷读（子代理目录树、历史打开、续跑、automation 汇总）都会抛
+`SessionFormatUnsupportedError: ... unknown to this harness and not marked ignorable;
+refusing to interpret the log — it was likely written by a newer harness`——
+子代理在目录里显示为「不可用」、整个会话无法从磁盘重开。
+
+v0.1.0 曾以 `web/session-follow-search-request` 事件做调用审计，正踩中此坑
+（v0.1.1 起改为本地文件审计）。已污染的日志可修复：给对应事件行补 `"ignorable":true`
+（信封契约允许、seq 不变），或等上游暴露 ignorable / 类型注册机制后原生解决。
 
 ## Quick Start
 
@@ -96,7 +110,7 @@ openrouter 方言按你 OpenRouter 账号上的模型计费。
 ## 开发
 
 ```sh
-npm test   # node --test，20 例：路由决策 / 回退链路 / 凭据解析序 / 双方言响应映射 / 端到端 fetch
+npm test   # node --test，21 例：路由决策 / 回退链路 / 凭据解析序 / 双方言响应映射 / 端到端 fetch / 会话日志安全回归
 ```
 
 ## Footer

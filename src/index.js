@@ -1,3 +1,6 @@
+import { appendFileSync, mkdirSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import {
 	buildBody,
 	buildOpenRouterBody,
@@ -17,7 +20,41 @@ export const inject = ["web"];
 /** Stable provider id; set `searchProvider: session-follow` on the web seam to select it. */
 const PROVIDER_ID = "session-follow";
 /** Attribution header, bumped with the package version. */
-const USER_AGENT = "dsh-web-search-session-follow/0.1.0";
+const USER_AGENT = "dsh-web-search-session-follow/0.1.1";
+
+/**
+ * Resolve the audit root: `$DSH_HOME` when set (matches harness layout),
+ * otherwise `~/.dsh`.
+ */
+function auditRoot() {
+	return process.env.DSH_HOME || join(homedir(), ".dsh");
+}
+
+/**
+ * Best-effort local call audit, one JSON line per search under
+ * `<DSH_HOME>/web-search-session-follow/audit.jsonl`.
+ *
+ * This deliberately does NOT write a session event anymore: v0.1.0 appended
+ * a custom `web/session-follow-search-request` event, but the harness core
+ * only accepts event types on its fixed `KNOWN_SESSION_EVENT_TYPES` allowlist
+ * (`Session.append` offers no way to mark events ignorable). Any session log
+ * containing an unknown type fails cold-load validation
+ * (`SessionFormatUnsupportedError`) — subagent catalogs rendered those children
+ * as unavailable and whole sessions could no longer be reopened from disk.
+ * See README "会话日志安全" for the full contract.
+ *
+ * @param {Record<string, unknown>} entry fields to record (never secrets)
+ * @param {string} [root] audit root override (tests); defaults to {@link auditRoot}
+ */
+export function recordAudit(entry, root = auditRoot()) {
+	try {
+		const dir = join(root, "web-search-session-follow");
+		mkdirSync(dir, { recursive: true });
+		appendFileSync(join(dir, "audit.jsonl"), `${JSON.stringify({ time: Date.now(), ...entry })}\n`);
+	} catch {
+		// auditing is best-effort; never block the search on a local write
+	}
+}
 
 /**
  * Register a search provider that follows the current session's routed model:
@@ -92,19 +129,15 @@ export function apply(ctx, config = {}) {
 				}
 				const endpoint = isOpenRouter ? `${route.baseURL}/chat/completions` : `${route.baseURL}/messages`;
 				const body = isOpenRouter ? buildOpenRouterBody(model, request.query, route) : buildBody(model, request.query, route);
-				try {
-					agent?.session?.append?.("web/session-follow-search-request", {
-						provider: providerLabel,
-						protocol: route.protocol,
-						model,
-						endpoint,
-						apiKeyEnv: route.apiKeyEnv,
-						query: request.query,
-						fallback: fallbackNote ?? false
-					});
-				} catch {
-					// recording is best-effort; never block the search on session append
-				}
+				recordAudit({
+					provider: providerLabel,
+					protocol: route.protocol,
+					model,
+					endpoint,
+					apiKeyEnv: route.apiKeyEnv,
+					query: request.query,
+					fallback: fallbackNote ?? false
+				});
 
 				const headers = isOpenRouter
 					? {
