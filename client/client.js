@@ -139,7 +139,7 @@ window.__ModuleLoader__.load({
 								jsx("button", { className: "wsf_icon", onClick: () => remove(key), children: "✕" }),
 								t && !t.busy && jsxs("span", { className: "wsf_test", children: [
 									t.ok === true && (t.total > 0
-										? jsxs("span", { className: "wsf_ok", children: ["✓ ", t.total, " 条结果", (t.samples || []).slice(0, 2).map((s, si) => jsxs("span", { children: [si === 0 ? "：" : "；", jsx("a", { href: s.url, target: "_blank", rel: "noreferrer", children: s.title || s.url })] })) }] })
+										? jsxs("span", { className: "wsf_ok", children: ["✓ ", t.total, " 条结果", (t.samples || []).slice(0, 2).map((s, si) => jsxs("span", { children: [si === 0 ? "：" : "；", jsx("a", { href: s.url, target: "_blank", rel: "noreferrer", children: s.title || s.url })] })) ] })
 										: jsx("span", { className: "wsf_err", children: "✓ 连通但 0 条结果" })),
 									t.ok === false && jsx("span", { className: "wsf_err", children: "✗ " + (t.error || "失败") })
 								] })
