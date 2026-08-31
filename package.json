@@ -1,9 +1,14 @@
 {
   "name": "dsh-web-search-session-follow",
-  "version": "0.1.1",
-  "description": "DSH web_search provider that follows the current session's routed model provider: per-provider search route table (endpoint + credential ref + model), no hidden fallback.",
+  "version": "0.2.0",
+  "description": "DSH web_search provider with a runtime-editable search priority chain: zai-web-search / anthropic-web-search / openrouter-online dialects, settings-UI panel, no hidden fallback.",
   "type": "module",
   "main": "src/index.js",
+  "exports": {
+    ".": "./src/index.js",
+    "./client": "./client/client.js",
+    "./package.json": "./package.json"
+  },
   "scripts": {
     "test": "node --test"
   },
@@ -12,6 +17,12 @@
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-runtime"
+      ]
     }
   }
 }

@@ -1,19 +1,27 @@
 # 插件：web-search-session-follow
-# 按当前会话路由的模型 provider 选择搜索端点与凭据；
-# 未配置的 provider 默认回退内置官方方案（可配 fallback: none 关闭）。
+# 运行时优先级链决定每次 web_search 走哪条路由（设置 UI「Web 搜索」面板可改，
+# 持久化到 ~/.dsh/web-search-session-follow/config.json，改完立即生效）。
+# 链上全部失败时按 fallback 策略：official（回退内置官方方案）| none（直接报错）。
 # 安装后需在 profile patch 层把 id: web 的 searchProvider 覆盖为 session-follow。
 - insert:
     - id: web-search-session-follow
       name: dsh-web-search-session-follow
-      inject: [web]
+      inject: [web, webServer]
       config:
-        # 回退策略：official（默认，未列出/方言不支持的 provider 回退内置官方方案）| none（保持报错）
+        # 部署种子优先级（首次保存设置后由 config.json 接管）。特殊键 "session" = 跟随当前会话路由。
+        priority: [zai-coding-cn, openrouter]
+        # 回退策略：official（默认）| none
         fallback: official
-        # 按 provider id 一行一条搜索路由。
-        # protocol 二选一：
+        # 搜索路由表。protocol 三选一：
         #   anthropic-web-search（默认）— Anthropic Messages + web_search_20250305 server tool
         #   openrouter-online          — OpenRouter chat/completions + 服务端 web 插件（url_citation 注释）
+        #   zai-web-search             — 智谱 bigmodel Anthropic 兼容端点 + web_search_prime（tool_result 块）
         routes:
+          zai-coding-cn:
+            protocol: zai-web-search
+            baseURL: https://open.bigmodel.cn/api/anthropic/v1
+            apiKeyEnv: ZAI_CODING_CN_API_KEY
+            model: glm-5.3-flash
           deepseek-official:
             baseURL: https://api.deepseek.com/anthropic/v1
             apiKeyEnv: DEEPSEEK_API_KEY

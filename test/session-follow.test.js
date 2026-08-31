@@ -1,19 +1,27 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, existsSync } from "node:fs";
+import { mkdtempSync, readFileSync, existsSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import {
 	buildBody,
 	buildOpenRouterBody,
+	DEFAULT_ZAI_API_KEY_ENV,
+	DEFAULT_ZAI_BASE_URL,
+	DEFAULT_ZAI_MODEL,
 	errorDetail,
 	mapOpenRouterResponse,
 	mapResponse,
+	mapZaiResponse,
 	normalizeRoute,
+	planAttempts,
+	PROTOCOL_ZAI,
 	resolveKey,
 	routeFor
 } from "../src/protocol.js";
+import { handleApiRequest } from "../src/http-api.js";
+import { loadRuntimeConfig, normalizePriority, saveRuntimeConfig } from "../src/runtime-config.js";
 import { apply, name, inject } from "../src/index.js";
 
 // All searches in this suite must audit into a throwaway dir, never the real ~/.dsh.
@@ -139,7 +147,7 @@ test("plugin registers one provider under id session-follow", () => {
 	assert.equal(registered[0].id, "session-follow");
 	assert.equal(registered[0].available(), true);
 	assert.equal(name, "web-search-session-follow");
-	assert.deepEqual(inject, ["web"]);
+	assert.deepEqual(inject, ["web", "webServer"]);
 });
 
 test("end-to-end search: follows routed provider route, sends key, maps sources", async () => {
@@ -320,5 +328,258 @@ test("end-to-end openrouter search: chat/completions + bearer-only auth + annota
 		assert.deepEqual(body.plugins, [{ id: "web", max_results: 5 }]);
 	} finally {
 		globalThis.fetch = REAL_FETCH;
+	}
+});
+
+// ── v0.2.0: zai-web-search dialect ────────────────────────────────────────
+
+test("normalizeRoute zai defaults differ from anthropic", () => {
+	const r = normalizeRoute({ protocol: PROTOCOL_ZAI });
+	assert.equal(r.protocol, PROTOCOL_ZAI);
+	assert.equal(r.baseURL, DEFAULT_ZAI_BASE_URL);
+	assert.equal(r.apiKeyEnv, DEFAULT_ZAI_API_KEY_ENV);
+});
+
+test("mapZaiResponse parses the stringified tool_result content", () => {
+	const out = mapZaiResponse({
+		content: [
+			{ type: "thinking", thinking: "..." },
+			{ type: "server_tool_use", name: "web_search_prime", input: { search_query: "q" } },
+			{ type: "tool_result", tool_use_id: "t1", content: JSON.stringify([
+				{ title: "T1", link: "https://z.example/1", content: "snippet 1", refer: "ref_1" },
+				{ title: "T1-dup", link: "https://z.example/1", content: "dup" },
+				{ title: "T2", link: "https://z.example/2", content: "snippet 2", refer: "ref_2" }
+			]) },
+			{ type: "text", text: "answer" }
+		]
+	});
+	assert.deepEqual(out.sources.map((s) => s.url), ["https://z.example/1", "https://z.example/2"]);
+	assert.equal(out.sources[0].title, "T1");
+	assert.equal(out.sources[0].snippet, "snippet 1");
+	assert.equal(out.truncated, false);
+});
+
+test("mapZaiResponse tolerates already-parsed arrays and prose-wrapped JSON", () => {
+	const arrayShape = mapZaiResponse({ content: [{ type: "tool_result", content: [{ link: "https://a.example/", title: "A" }] }] });
+	assert.deepEqual(arrayShape.sources, [{ url: "https://a.example/", title: "A" }]);
+	const wrapped = mapZaiResponse({ content: [{ type: "tool_result", content: "结果如下：[{\"link\":\"https://b.example/\"}] 仅供参考" }] });
+	assert.deepEqual(wrapped.sources.map((s) => s.url), ["https://b.example/"]);
+});
+
+test("mapZaiResponse accepts the canonical web_search_tool_result shape too", () => {
+	const out = mapZaiResponse({ content: [{ type: "web_search_tool_result", content: [{ type: "web_search_result", url: "https://canon.example/" }] }] });
+	assert.deepEqual(out.sources.map((s) => s.url), ["https://canon.example/"]);
+});
+
+test("mapZaiResponse throws when no tool_result came back", () => {
+	assert.throws(() => mapZaiResponse({ content: [{ type: "text", text: "no search ran" }] }), /tool_result/);
+});
+
+test("end-to-end zai search: bigmodel anthropic endpoint + tool_result mapping", async () => {
+	const { ctx, registered } = makeCtx({
+		routed: { provider: "zai-coding-cn", model: "glm-5.3-flash" },
+		credentialValue: "zai-test-key"
+	});
+	let captured;
+	globalThis.fetch = async (url, init) => {
+		captured = { url, init };
+		return new Response(JSON.stringify({
+			content: [
+				{ type: "server_tool_use", name: "web_search_prime", input: { search_query: "DeepSeek V4" } },
+				{ type: "tool_result", tool_use_id: "t1", content: JSON.stringify([{ title: "发布", link: "https://z.example/v4", content: "snip", refer: "ref_1" }]) }
+			]
+		}), { status: 200 });
+	};
+	try {
+		apply(ctx, { routes: { "zai-coding-cn": { protocol: PROTOCOL_ZAI } } });
+		const out = await registered[0].search({ query: "DeepSeek V4 发布" });
+		assert.deepEqual(out.sources.map((s) => s.url), ["https://z.example/v4"]);
+		assert.equal(captured.url, `${DEFAULT_ZAI_BASE_URL}/messages`);
+		assert.equal(captured.init.headers["x-api-key"], "zai-test-key");
+		assert.equal(captured.init.headers["anthropic-version"], "2023-06-01");
+		const body = JSON.parse(captured.init.body);
+		assert.equal(body.model, DEFAULT_ZAI_MODEL);
+		assert.deepEqual(body.tools, [{ type: "web_search_20250305", name: "web_search", max_uses: 5 }]);
+	} finally {
+		globalThis.fetch = REAL_FETCH;
+	}
+});
+
+// ── v0.2.0: runtime priority chain ────────────────────────────────────────
+
+test("planAttempts keeps order, resolves session, skips unknown and invalid routes", () => {
+	const routes = {
+		zai: { protocol: PROTOCOL_ZAI },
+		or: { protocol: "openrouter-online" },
+		bad: { protocol: "carrier-pigeon" }
+	};
+	const plan = planAttempts(["zai", "missing", "session", "bad"], { provider: "or", model: "m-1" }, routes);
+	assert.equal(plan.length, 4);
+	assert.equal(plan[0].ok, true);
+	assert.equal(plan[0].provider, "zai");
+	assert.equal(plan[1].ok, false);
+	assert.match(plan[1].reason, /不在 routes 配置中/);
+	assert.equal(plan[2].ok, true);
+	assert.equal(plan[2].provider, "or");
+	assert.equal(plan[2].sessionModel, "m-1");
+	assert.equal(plan[3].ok, false);
+	assert.match(plan[3].reason, /未知路由协议/);
+});
+
+test("priority chain: first route fails, second serves; audit records the failed hop", async () => {
+	const { ctx, registered } = makeCtx({ routed: { provider: "deepseek-official", model: "m" }, credentialValue: "sk" });
+	const calls = [];
+	globalThis.fetch = async (url) => {
+		calls.push(String(url));
+		if (calls.length === 1) return new Response(JSON.stringify({ error: { message: "zai exploded" } }), { status: 500 });
+		return new Response(JSON.stringify({
+			choices: [{ message: { annotations: [{ type: "url_citation", url_citation: { url: "https://or.example/", title: "T", content: "C" } }] } }]
+		}), { status: 200 });
+	};
+	try {
+		apply(ctx, {
+			priority: ["zai-coding-cn", "openrouter"],
+			routes: {
+				"zai-coding-cn": { protocol: PROTOCOL_ZAI, model: "glm-test" },
+				openrouter: { protocol: "openrouter-online", model: "or-model" }
+			}
+		});
+		const out = await registered[0].search({ query: "q" });
+		assert.deepEqual(out.sources.map((s) => s.url), ["https://or.example/"]);
+		assert.deepEqual(calls, [
+			`${DEFAULT_ZAI_BASE_URL}/messages`,
+			"https://openrouter.ai/api/v1/chat/completions"
+		]);
+		const auditPath = join(process.env.DSH_HOME, "web-search-session-follow", "audit.jsonl");
+		const line = JSON.parse(readFileSync(auditPath, "utf8").trimEnd().split("\n").pop());
+		assert.equal(line.provider, "openrouter");
+		assert.equal(line.fallback, false);
+		assert.equal(line.attempts.length, 1);
+		assert.equal(line.attempts[0].key, "zai-coding-cn");
+		assert.match(line.attempts[0].error, /HTTP 500/);
+	} finally {
+		globalThis.fetch = REAL_FETCH;
+	}
+});
+
+test("priority chain all-fail with fallback none aggregates every hop in one error", async () => {
+	const { ctx, registered } = makeCtx({ routed: { provider: "gateway-x", model: "m-1" }, credentialValue: "k" });
+	let fetched = 0;
+	globalThis.fetch = async () => {
+		fetched += 1;
+		return new Response(JSON.stringify({ error: { message: "down" } }), { status: 503 });
+	};
+	try {
+		apply(ctx, { priority: ["zai-coding-cn", "session"], routes: { "zai-coding-cn": { protocol: PROTOCOL_ZAI } }, fallback: "none" });
+		await assert.rejects(
+			() => registered[0].search({ query: "q" }),
+			/优先级链全部失败：zai-coding-cn（.*HTTP 503.*） → session（会话路由 "gateway-x" 没有配置搜索路由.*）。当前配置 fallback:"none"，不回退/s
+		);
+		assert.equal(fetched, 1);
+	} finally {
+		globalThis.fetch = REAL_FETCH;
+	}
+});
+
+// ── v0.2.0: runtime config file ───────────────────────────────────────────
+
+test("normalizePriority trims, dedupes, caps and falls back to session-follow", () => {
+	assert.deepEqual(normalizePriority(undefined), ["session"]);
+	assert.deepEqual(normalizePriority([]), ["session"]);
+	assert.deepEqual(normalizePriority([" a ", "a", "b", 3, ""]), ["a", "b"]);
+	assert.deepEqual(normalizePriority(["zai-coding-cn", "openrouter"]), ["zai-coding-cn", "openrouter"]);
+	assert.equal(normalizePriority(Array.from({ length: 12 }, (_, i) => `r${i}`)).length, 8);
+});
+
+test("runtime config save/load roundtrip; absent and corrupt files read as undefined", () => {
+	const root = mkdtempSync(join(tmpdir(), "sfs-cfg-"));
+	assert.equal(loadRuntimeConfig(root), undefined);
+	const saved = saveRuntimeConfig(root, { priority: ["zai-coding-cn", "openrouter"], fallback: "none" });
+	assert.deepEqual(saved, { priority: ["zai-coding-cn", "openrouter"], fallback: "none" });
+	assert.deepEqual(loadRuntimeConfig(root), saved);
+	// patch merge keeps untouched fields
+	const merged = saveRuntimeConfig(root, { fallback: "official" });
+	assert.deepEqual(merged, { priority: ["zai-coding-cn", "openrouter"], fallback: "official" });
+	// garbage file → treated as absent, never throws
+	writeFileSync(join(root, "web-search-session-follow", "config.json"), "{not json");
+	assert.equal(loadRuntimeConfig(root), undefined);
+	// normalization is enforced on save, so a bad priority cannot persist
+	const repaired = saveRuntimeConfig(root, { priority: "not-an-array" });
+	assert.deepEqual(repaired.priority, ["session"]);
+});
+
+// ── v0.2.0: settings API router ───────────────────────────────────────────
+
+test("http api: config get/validate/persist + test dispatch + 404", async () => {
+	const seen = [];
+	const io = {
+		getConfig: async () => ({ priority: ["a"], fallback: "official", routes: { a: { protocol: "zai-web-search", hasKey: true } } }),
+		persist: async (patch) => { seen.push(patch); return { priority: patch.priority ?? ["a"], fallback: patch.fallback ?? "official" }; },
+		testRun: async (key) => ({ ok: true, key, total: 1 })
+	};
+	const get = await handleApiRequest({ method: "GET", subPath: "config", body: {}, io });
+	assert.equal(get.code, 200);
+	assert.deepEqual(get.body.priority, ["a"]);
+
+	const badFallback = await handleApiRequest({ method: "POST", subPath: "config", body: { fallback: "yolo" }, io });
+	assert.equal(badFallback.code, 400);
+
+	const badPriority = await handleApiRequest({ method: "POST", subPath: "config", body: { priority: "zai" }, io });
+	assert.equal(badPriority.code, 400);
+
+	const empty = await handleApiRequest({ method: "POST", subPath: "config", body: {}, io });
+	assert.equal(empty.code, 400);
+
+	const ok = await handleApiRequest({ method: "POST", subPath: "config", body: { priority: ["zai-coding-cn"], fallback: "none" }, io });
+	assert.equal(ok.code, 200);
+	assert.deepEqual(seen, [{ priority: ["zai-coding-cn"], fallback: "none" }]);
+
+	const missingKey = await handleApiRequest({ method: "POST", subPath: "test", body: {}, io });
+	assert.equal(missingKey.code, 400);
+
+	const ran = await handleApiRequest({ method: "POST", subPath: "test", body: { key: "zai-coding-cn" }, io });
+	assert.equal(ran.code, 200);
+	assert.deepEqual(ran.body, { ok: true, key: "zai-coding-cn", total: 1 });
+
+	const notFound = await handleApiRequest({ method: "GET", subPath: "nope", body: {}, io });
+	assert.equal(notFound.code, 404);
+});
+
+test("webServer injection registers the /web-search prefix route", () => {
+	const registered = [];
+	const ctx2 = {
+		web: { registerSearchProvider: () => {} },
+		webServer: { register: (spec) => registered.push(spec) },
+		inject: (ids, fn) => { if (ids.includes("webServer")) fn({ webServer: ctx2.webServer, effect: (cb) => cb() }); },
+		get: () => undefined
+	};
+	apply(ctx2, {});
+	assert.equal(registered.length, 1);
+	assert.equal(registered[0].kind, "prefix");
+	assert.equal(registered[0].path, "/web-search");
+});
+
+test("settings panel runtime edit overrides the cordis priority seed on the next search", async () => {
+	const { ctx, registered } = makeCtx({ routed: { provider: "openrouter", model: "m" }, credentialValue: "sk" });
+	const calls = [];
+	globalThis.fetch = async (url) => {
+		calls.push(String(url));
+		return new Response(JSON.stringify({
+			content: [{ type: "web_search_tool_result", content: [{ type: "web_search_result", url: `https://hop${calls.length}.example/` }] }]
+		}), { status: 200 });
+	};
+	// isolated DSH_HOME so the persisted config.json never leaks into other tests
+	const savedHome = process.env.DSH_HOME;
+	process.env.DSH_HOME = mkdtempSync(join(tmpdir(), "sfs-runtime-"));
+	try {
+		apply(ctx, { priority: ["session"], routes: { "deepseek-official": {}, "zai-coding-cn": { protocol: PROTOCOL_ZAI } } });
+		// simulate the panel persisting a new priority through the plugin's own API
+		saveRuntimeConfig(process.env.DSH_HOME, { priority: ["zai-coding-cn"] });
+		const out = await registered[0].search({ query: "q" });
+		assert.deepEqual(calls, [`${DEFAULT_ZAI_BASE_URL}/messages`]);
+		assert.equal(out.sources[0].url, "https://hop1.example/");
+	} finally {
+		globalThis.fetch = REAL_FETCH;
+		process.env.DSH_HOME = savedHome;
 	}
 });

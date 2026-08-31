@@ -15,25 +15,37 @@ export const PROTOCOL_ANTHROPIC = "anthropic-web-search";
 export const PROTOCOL_OPENROUTER = "openrouter-online";
 export const DEFAULT_OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1";
 export const DEFAULT_OPENROUTER_API_KEY_ENV = "OPENROUTER_API_KEY";
+/**
+ * Z.AI (open.bigmodel.cn) exposes the web_search_20250305 server tool on its
+ * Anthropic-compatible coding endpoint, but routes it through its own
+ * `web_search_prime` engine: the reply carries a `tool_result` block whose
+ * `content` is a JSON string of `{title, link, content, refer}` items instead
+ * of Anthropic's `web_search_tool_result`. Same request shape, third dialect.
+ */
+export const PROTOCOL_ZAI = "zai-web-search";
+export const DEFAULT_ZAI_BASE_URL = "https://open.bigmodel.cn/api/anthropic/v1";
+export const DEFAULT_ZAI_API_KEY_ENV = "ZAI_CODING_CN_API_KEY";
+export const DEFAULT_ZAI_MODEL = "glm-5.3-flash";
 
 /**
  * Normalize one route entry from config into fully-defaulted options.
  * @param {object|undefined} route config route entry; `protocol` picks the wire
- *        dialect ("anthropic-web-search" | "openrouter-online")
+ *        dialect ("anthropic-web-search" | "openrouter-online" | "zai-web-search")
  * @returns {{protocol: string, baseURL: string, apiKeyEnv: string, model?: string,
  *            apiKey?: string, apiVersion: string, maxTokens: number,
  *            maxUses: number, maxResults: number}}
  */
 export function normalizeRoute(route = {}) {
 	const protocol = route.protocol ?? PROTOCOL_ANTHROPIC;
-	if (protocol !== PROTOCOL_ANTHROPIC && protocol !== PROTOCOL_OPENROUTER) {
-		throw new Error(`session-follow: 未知路由协议 "${protocol}"（支持 ${PROTOCOL_ANTHROPIC} / ${PROTOCOL_OPENROUTER}）`);
+	if (protocol !== PROTOCOL_ANTHROPIC && protocol !== PROTOCOL_OPENROUTER && protocol !== PROTOCOL_ZAI) {
+		throw new Error(`session-follow: 未知路由协议 "${protocol}"（支持 ${PROTOCOL_ANTHROPIC} / ${PROTOCOL_OPENROUTER} / ${PROTOCOL_ZAI}）`);
 	}
 	const isOpenRouter = protocol === PROTOCOL_OPENROUTER;
+	const isZai = protocol === PROTOCOL_ZAI;
 	return {
 		protocol,
-		baseURL: route.baseURL ?? (isOpenRouter ? DEFAULT_OPENROUTER_BASE_URL : DEFAULT_BASE_URL),
-		apiKeyEnv: route.apiKeyEnv ?? (isOpenRouter ? DEFAULT_OPENROUTER_API_KEY_ENV : DEFAULT_API_KEY_ENV),
+		baseURL: route.baseURL ?? (isOpenRouter ? DEFAULT_OPENROUTER_BASE_URL : isZai ? DEFAULT_ZAI_BASE_URL : DEFAULT_BASE_URL),
+		apiKeyEnv: route.apiKeyEnv ?? (isOpenRouter ? DEFAULT_OPENROUTER_API_KEY_ENV : isZai ? DEFAULT_ZAI_API_KEY_ENV : DEFAULT_API_KEY_ENV),
 		...(route.model != null && route.model !== "" ? { model: route.model } : {}),
 		...(route.apiKey != null && route.apiKey !== "" ? { apiKey: route.apiKey } : {}),
 		apiVersion: route.apiVersion ?? DEFAULT_API_VERSION,
@@ -181,6 +193,95 @@ export function errorDetail(bodyText) {
 	} catch {
 		return bodyText.slice(0, 200);
 	}
+}
+
+/**
+ * Map a Z.AI (bigmodel.cn) response to the seam's normalized search result.
+ * Z.AI runs the search through its `web_search_prime` engine and returns a
+ * `tool_result` block whose `content` is either a JSON string or an already
+ * parsed array of `{title, link, content, refer}` items. A canonical
+ * `web_search_tool_result` block is also accepted (future-proofing). Throws
+ * when neither shape appears — same contract as mapResponse: absence of a
+ * search-result block is an error, not a prose fallback.
+ */
+export function mapZaiResponse(response) {
+	const blocks = response.content ?? [];
+	for (const block of blocks) {
+		if (block.type === "web_search_tool_result") return mapResponse(response);
+	}
+	for (const block of blocks) {
+		if (block.type !== "tool_result") continue;
+		const sources = zaiSources(block.content);
+		if (sources.length > 0) return { sources, truncated: false };
+	}
+	throw new Error("session-follow: Z.AI 响应没有可用的 tool_result 搜索结果块——请求可能没有触发 web_search_prime（检查 baseURL、api 版本与模型名）");
+}
+
+/** Parse one tool_result block's content into deduped sources; [] when unparseable. */
+function zaiSources(content) {
+	let raw = content;
+	if (typeof raw === "string") {
+		const text = raw.trim();
+		const start = text.indexOf("[");
+		const end = text.lastIndexOf("]");
+		if (start === -1 || end <= start) return [];
+		try {
+			raw = JSON.parse(text.slice(start, end + 1));
+		} catch {
+			return [];
+		}
+	}
+	if (!Array.isArray(raw)) return [];
+	const seen = new Set();
+	const sources = [];
+	for (const item of raw) {
+		const url = typeof item?.link === "string" && item.link.length > 0 ? item.link : typeof item?.url === "string" ? item.url : "";
+		if (url.length === 0 || seen.has(url)) continue;
+		seen.add(url);
+		sources.push({
+			url,
+			...(typeof item?.title === "string" && item.title.length > 0 ? { title: item.title } : {}),
+			...(typeof item?.content === "string" && item.content.length > 0 ? { snippet: item.content } : {})
+		});
+	}
+	return sources;
+}
+
+/**
+ * Build the ordered attempt plan for one search from the runtime priority
+ * list. The special key "session" resolves the routed provider's own route;
+ * unknown keys and invalid route configs become skippable failures (never
+ * fatal — the chain moves on). Pure; the caller executes the plan.
+ * @param {string[]} keys runtime priority list (route keys, may include "session")
+ * @param {{provider?: unknown, model?: unknown}|undefined} routed session route header
+ * @param {Record<string, object>} routes config route table keyed by provider id
+ * @returns {Array<{key: string, ok: true, provider: string, sessionModel?: string, route: object}
+ *               |{key: string, ok: false, reason: string}>}
+ */
+export function planAttempts(keys, routed, routes) {
+	const plan = [];
+	for (const key of keys) {
+		if (key === "session") {
+			const picked = routeFor(routed, routes);
+			plan.push(
+				picked.ok
+					? { key, ok: true, provider: picked.provider, ...(picked.sessionModel !== undefined ? { sessionModel: picked.sessionModel } : {}), route: picked.route }
+					: { key, ok: false, reason: picked.reason }
+			);
+			continue;
+		}
+		const raw = routes?.[key];
+		if (raw === undefined) {
+			plan.push({ key, ok: false, reason: `路由 "${key}" 不在 routes 配置中，已跳过` });
+			continue;
+		}
+		try {
+			plan.push({ key, ok: true, provider: key, route: normalizeRoute(raw) });
+		} catch (error) {
+			plan.push({ key, ok: false, reason: `路由 "${key}" 配置无效：${error instanceof Error ? error.message : String(error)}` });
+		}
+	}
+	return plan;
 }
 
 /**
