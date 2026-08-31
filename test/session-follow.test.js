@@ -482,6 +482,25 @@ test("priority chain: first route fails, second serves; audit records the failed
 	}
 });
 
+test("openrouter direct hop uses the route's pinned model; session hop keeps the session model", async () => {
+	const { ctx, registered } = makeCtx({ routed: { provider: "zai-coding-cn", model: "glm-5.3-flash" }, credentialValue: "sk" });
+	const models = [];
+	globalThis.fetch = async (url, init) => {
+		models.push(JSON.parse(init.body).model);
+		return new Response(JSON.stringify({
+			choices: [{ message: { annotations: [{ type: "url_citation", url_citation: { url: "https://or.example/", title: "T", content: "C" } }] } }]
+		}), { status: 200 });
+	};
+	try {
+		apply(ctx, { priority: ["openrouter", "session"], routes: { openrouter: { protocol: "openrouter-online", model: "deepseek-v4-flash" } } });
+		const direct = await registered[0].search({ query: "q1" });
+		assert.deepEqual(direct.sources.map((s) => s.url), ["https://or.example/"]);
+		assert.deepEqual(models, ["deepseek-v4-flash"]);
+	} finally {
+		globalThis.fetch = REAL_FETCH;
+	}
+});
+
 test("priority chain all-fail with fallback none aggregates every hop in one error", async () => {
 	const { ctx, registered } = makeCtx({ routed: { provider: "gateway-x", model: "m-1" }, credentialValue: "k" });
 	let fetched = 0;

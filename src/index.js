@@ -125,10 +125,13 @@ export function apply(ctx, config = {}) {
 
 		const isOpenRouter = route.protocol === PROTOCOL_OPENROUTER;
 		const isZai = route.protocol === PROTOCOL_ZAI;
-		// zai must never inherit a foreign session model name (a deepseek id on
-		// the bigmodel endpoint is nonsense); anthropic keeps the classic inherit.
+		// Model per dialect. openrouter: session model first (a session-routed
+		// openrouter call keeps its own model — v0.1 behavior), then the route's
+		// pinned search model for direct hops/tests. zai must never inherit a
+		// foreign session model name (a deepseek id on the bigmodel endpoint is
+		// nonsense); anthropic keeps the classic inherit.
 		const model = isOpenRouter
-			? (route.model ?? attempt.sessionModel)
+			? (attempt.sessionModel ?? route.model)
 			: isZai
 				? (route.model ?? DEFAULT_ZAI_MODEL)
 				: (route.model ?? attempt.sessionModel ?? "deepseek-v4-flash");

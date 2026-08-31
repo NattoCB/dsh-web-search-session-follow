@@ -29,7 +29,10 @@
           openrouter:
             protocol: openrouter-online
             apiKeyEnv: OPENROUTER_API_KEY
-            # model 缺省跟随会话当前模型；每次搜索 = 一轮带服务端搜索结果的完整 LLM 调用，
-            # 按 OpenRouter 计费。maxResults 控制注入的搜索结果条数。
+            # model 语义：会话模型优先（openrouter 会话保持跟随行为）；
+            # 直连跳（优先级链显式 key / 面板测试）无会话模型时用此默认。
+            model: deepseek-v4-flash
+            # 每次搜索 = 一轮带服务端搜索结果的完整 LLM 调用，按 OpenRouter 计费。
+            # maxResults 控制注入的搜索结果条数。
             maxResults: 5
         # model 缺省时跟随会话当前模型；apiVersion/maxTokens/maxUses 同内置默认。
