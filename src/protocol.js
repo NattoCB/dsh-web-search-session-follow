@@ -198,11 +198,14 @@ export function errorDetail(bodyText) {
 /**
  * Map a Z.AI (bigmodel.cn) response to the seam's normalized search result.
  * Z.AI runs the search through its `web_search_prime` engine and returns a
- * `tool_result` block whose `content` is either a JSON string or an already
- * parsed array of `{title, link, content, refer}` items. A canonical
+ * `tool_result` block whose `content` is a stringified source list — in
+ * practice single-quoted pseudo-JSON with concatenated top-level arrays
+ * (`[{'text': [{'title', 'link', 'content', 'refer'}...]}][[]]`); strict-JSON
+ * strings and already-parsed arrays are also accepted. A canonical
  * `web_search_tool_result` block is also accepted (future-proofing). Throws
  * when neither shape appears — same contract as mapResponse: absence of a
- * search-result block is an error, not a prose fallback.
+ * search-result block is an error, not a prose fallback. The error carries
+ * the observed block types and stop_reason (never secrets) for diagnosis.
  */
 export function mapZaiResponse(response) {
 	const blocks = response.content ?? [];
@@ -214,27 +217,121 @@ export function mapZaiResponse(response) {
 		const sources = zaiSources(block.content);
 		if (sources.length > 0) return { sources, truncated: false };
 	}
-	throw new Error("session-follow: Z.AI 响应没有可用的 tool_result 搜索结果块——请求可能没有触发 web_search_prime（检查 baseURL、api 版本与模型名）");
+	throw new Error(
+		`session-follow: Z.AI 响应没有可用的 tool_result 搜索结果块` +
+			`（blocks=[${blocks.map((block) => block.type).join(",") || "空"}], stop_reason=${response.stop_reason ?? "unknown"}）——` +
+			`请求可能没有触发 web_search_prime（检查 baseURL、api 版本与模型名）`
+	);
 }
 
-/** Parse one tool_result block's content into deduped sources; [] when unparseable. */
+/**
+ * Z.AI's tool_result content is not always valid JSON: the wire frequently
+ * carries single-quoted pseudo-JSON with concatenated top-level arrays
+ * (e.g. `[{'text': []}][[]]`). Convert single-quoted strings to double-quoted
+ * ones (escaping embedded double quotes); backslash escapes pass through.
+ */
+function zaiNormalizeQuotes(text) {
+	let out = "";
+	let inString = false;
+	for (let i = 0; i < text.length; i++) {
+		const ch = text[i];
+		if (!inString) {
+			if (ch === "'") {
+				inString = true;
+				out += '"';
+			} else {
+				out += ch;
+			}
+			continue;
+		}
+		if (ch === "\\") {
+			out += ch + (text[i + 1] ?? "");
+			i++;
+		} else if (ch === "'") {
+			inString = false;
+			out += '"';
+		} else if (ch === '"') {
+			out += '\\"';
+		} else {
+			out += ch;
+		}
+	}
+	return out;
+}
+
+/** Parse each concatenated top-level `[...]` group; malformed groups are skipped. */
+function zaiParseGroups(text) {
+	const spans = [];
+	let depth = 0;
+	let start = -1;
+	let inString = false;
+	for (let i = 0; i < text.length; i++) {
+		const ch = text[i];
+		if (inString) {
+			if (ch === "\\") i++;
+			else if (ch === '"') inString = false;
+			continue;
+		}
+		if (ch === '"') inString = true;
+		else if (ch === "[") {
+			if (depth === 0) start = i;
+			depth++;
+		} else if (ch === "]") {
+			depth--;
+			if (depth === 0 && start !== -1) {
+				spans.push(text.slice(start, i + 1));
+				start = -1;
+			}
+		}
+	}
+	const parsed = [];
+	for (const span of spans) {
+		try {
+			parsed.push(JSON.parse(span));
+		} catch {
+			// one bad group must not sink the rest
+		}
+	}
+	return parsed.flat();
+}
+
+/** Depth-first collect objects that carry a `link`/`url` string field. */
+function zaiCollect(value, sink) {
+	if (Array.isArray(value)) {
+		for (const item of value) zaiCollect(item, sink);
+		return;
+	}
+	if (value === null || typeof value !== "object") return;
+	const link = typeof value.link === "string" ? value.link : typeof value.url === "string" ? value.url : "";
+	if (link.length > 0) {
+		sink.push(value);
+		return;
+	}
+	for (const child of Object.values(value)) zaiCollect(child, sink);
+}
+
+/**
+ * Parse one tool_result block's content into deduped sources; [] when
+ * unparseable. Accepts an already-parsed array, a strict-JSON string, or the
+ * real-world single-quoted pseudo-JSON wire format.
+ */
 function zaiSources(content) {
 	let raw = content;
 	if (typeof raw === "string") {
 		const text = raw.trim();
-		const start = text.indexOf("[");
-		const end = text.lastIndexOf("]");
-		if (start === -1 || end <= start) return [];
 		try {
-			raw = JSON.parse(text.slice(start, end + 1));
+			raw = JSON.parse(text);
 		} catch {
-			return [];
+			const groups = zaiParseGroups(zaiNormalizeQuotes(text));
+			if (groups.length === 0) return [];
+			raw = groups;
 		}
 	}
-	if (!Array.isArray(raw)) return [];
+	const items = [];
+	zaiCollect(raw, items);
 	const seen = new Set();
 	const sources = [];
-	for (const item of raw) {
+	for (const item of items) {
 		const url = typeof item?.link === "string" && item.link.length > 0 ? item.link : typeof item?.url === "string" ? item.url : "";
 		if (url.length === 0 || seen.has(url)) continue;
 		seen.add(url);

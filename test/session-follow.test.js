@@ -373,6 +373,26 @@ test("mapZaiResponse accepts the canonical web_search_tool_result shape too", ()
 
 test("mapZaiResponse throws when no tool_result came back", () => {
 	assert.throws(() => mapZaiResponse({ content: [{ type: "text", text: "no search ran" }] }), /tool_result/);
+	try {
+		mapZaiResponse({ content: [{ type: "text", text: "no search ran" }], stop_reason: "end_turn" });
+		assert.fail("should have thrown");
+	} catch (error) {
+		assert.match(error.message, /blocks=\[text\]/);
+		assert.match(error.message, /stop_reason=end_turn/);
+	}
+});
+
+test("mapZaiResponse parses the real single-quoted pseudo-JSON wire format", () => {
+	// Observed 2026-08-31 live wire: concatenated top-level arrays, single quotes,
+	// empty leading groups, and double quotes embedded inside string values.
+	const wire =
+		"[{'text': [], 'type': 'text'}][[]]" +
+		"[{'text': [{'title': '报价「X」页', 'link': 'https://quote.example/zs000852.html', 'content': '中证1000 最新价格 \"仅供参考\"', 'refer': 'ref_1'}, " +
+		"{'title': '雪球页', 'link': 'https://xueqiu.example/S', 'content': '行情', 'refer': 'ref_2'}]}]";
+	const out = mapZaiResponse({ content: [{ type: "tool_result", tool_use_id: "t1", content: wire }] });
+	assert.deepEqual(out.sources.map((s) => s.url), ["https://quote.example/zs000852.html", "https://xueqiu.example/S"]);
+	assert.equal(out.sources[0].title, "报价「X」页");
+	assert.equal(out.sources[0].snippet, '中证1000 最新价格 "仅供参考"');
 });
 
 test("end-to-end zai search: bigmodel anthropic endpoint + tool_result mapping", async () => {
