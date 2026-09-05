@@ -15,6 +15,10 @@
   <b>每次调用读会话真实路由</b> —— <code>ctx.web.registerSearchProvider</code>
 </div>
 
+<p align="center">
+  <img alt="Web GUI 设置 → Web 搜索面板：运行时优先级链 + 回退策略 + 单路由连通性测试" src="assets/web-search-settings.png" width="520" />
+</p>
+
 > **一个替换 DeepSeek Harness 内置 `web_search` 搜索后端的 provider 插件。**
 > 内置实现把端点和凭据写死为 DeepSeek 官方（自配网关的用户必现认证失败）；本插件改为**按当前会话路由的
 > model provider** 查路由表：用该 provider 自己的端点、凭据引用与协议方言完成搜索，未识别的 provider
