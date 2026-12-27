@@ -20,17 +20,20 @@
 </p>
 
 > **一个替换 DeepSeek Harness 内置 `web_search` 搜索后端的 provider 插件。**
-> 内置实现把端点和凭据写死为 DeepSeek 官方（自配网关的用户必现认证失败）；本插件改为**按当前会话路由的
-> model provider** 查路由表：用该 provider 自己的端点、凭据引用与协议方言完成搜索，未识别的 provider
-> 默认回退内置官方方案，整条链路在报错中透明说明。English: per-session routed search with a
-> configurable dialect table and a built-in official fallback.
+> 可按会话的模型提供方选择端点、凭据和搜索协议。支持直接指定搜索路由，也可配置多级回退。
+
+## 可选的 DeepSeek 账号搜索
+
+在插件已有的 `config` 下添加 `accountSearch: true`。此选项默认关闭。**安装默认的优先级链没有 `session`，请在设置页加上它。** 若只想跟随会话，请把优先级设为仅 `session`，回退设为 `none`。排在 `session` 之前的路由仍会先执行。
+
+当 `session` 轮到一个已登录的 `deepseek-account` 会话时，插件向 DSH 请求账号授权，使用官方 Messages 端点和 `deepseek-v4-flash` 搜索。请求会消耗账号额度。授权或搜索失败时会停止，避免切换到另一种计费方式。单独命名的路由和设置页测试不会申请账号授权。成功后本地审计会记录查询、模型及端点。
 
 ## 能力
 
 | 能力 | 机制 |
 |---|---|
 | **运行时优先级链** | 每次搜索按优先级列表从上到下尝试，第一个成功的路由生效；特殊键 `session` = 跟随当前会话路由。设置 UI「Web 搜索」面板可拖动调整，保存即生效（持久化到 `<DSH_HOME>/web-search-session-follow/config.json`，每次调用现读、无需重启） |
-| **会话跟随路由** | `session` 键实时读 `agents.currentInitiator().session.requestHeader().config` 的 `{provider, model}`，不缓存、不猜测 |
+| **会话跟随路由** | `session` 优先读取 `session.requestContext()`，旧版可回退到 `session.requestHeader().config` |
 | **方言路由表** | 路由条目 `protocol` 三选一：`anthropic-web-search`（Anthropic Messages + server tool `web_search_20250305`）｜`openrouter-online`（chat/completions + 服务端 web 插件，解析 `url_citation` 注释）｜`zai-web-search`（智谱 bigmodel Anthropic 兼容端点，`web_search_prime` 引擎，解析 `tool_result` 块的字符串化 JSON 内容） |
 | **官方方案回退** | 优先级链全部失败才回退内置官方路由（同 `@deepseek-ai/dsh-web-search-deepseek` 默认值）；错误信息列出每一跳的失败原因；`fallback: none` 可关闭（省余额） |
 | **设置 UI 面板** | Web GUI 设置弹窗侧栏「Web 搜索」：优先级排序（↑↓/增删）、回退策略切换、每路由一键连通性测试（真实发一次搜索） |
@@ -120,8 +123,7 @@ Web GUI → 设置 → 侧栏「Web 搜索」：
 ## FAQ
 
 **和内置 provider 的区别？**
-内置 `deepseek-official` 只有一个写死的端点 + 一把固定引用的 key；本插件按会话路由切换端点/凭据/方言，
-并对未知 provider 回退而非报死。参见上游讨论 [deepseek-harness #408](https://github.com/deepseek-ai/deepseek-harness/discussions/408)、[#1078](https://github.com/deepseek-ai/deepseek-harness/discussions/1078)。
+插件可以使用不同的网关协议和优先级。除已启用的账号搜索外，路由失败后是否使用官方 API Key 取决于回退设置。参见上游讨论 [deepseek-harness #408](https://github.com/deepseek-ai/deepseek-harness/discussions/408)、[#1078](https://github.com/deepseek-ai/deepseek-harness/discussions/1078)。
 
 **任意网关都能接吗？**
 只有说这三种方言之一的网关可以纯配置接入。网关完全不支持服务端搜索时（如仅 OpenAI chat-completions
@@ -135,7 +137,7 @@ Web GUI → 设置 → 侧栏「Web 搜索」：
 ## 开发
 
 ```sh
-npm test   # node --test，35 例：优先级链 / 三方言响应映射 / 路由决策 / 回退链路 / 凭据解析序 / 运行时配置文件 / 设置 API / 端到端 fetch / 会话日志安全回归
+npm test   # 测试账号授权、路由、回退、协议、设置和审计
 ```
 
 ## Footer
