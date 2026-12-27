@@ -17,6 +17,7 @@ import {
 } from "./protocol.js";
 import { loadRuntimeConfig, normalizePriority, saveRuntimeConfig } from "./runtime-config.js";
 import { handleApiRequest } from "./http-api.js";
+import { searchWithAccount } from "./deepseek-account.js";
 
 /** Cordis plugin name used by loader diagnostics. */
 export const name = "web-search-session-follow";
@@ -77,7 +78,7 @@ export function recordAudit(entry, root = auditRoot()) {
  *
  * @param {object} ctx cordis plugin context (`ctx.web`, optional `ctx.webServer`,
  *        `ctx.get('agents')`, `ctx.get('credentials')`)
- * @param {{routes?: Record<string, object>, fallback?: "official"|"none",
+ * @param {{routes?: Record<string, object>, fallback?: "official"|"none", accountSearch?: boolean,
  *          priority?: string[]}} config from cordis.patch.yml insert; `priority`
  *        here is only the deployment seed — once the settings panel saves once,
  *        the persisted config.json takes precedence.
@@ -99,9 +100,12 @@ export function apply(ctx, config = {}) {
 	};
 
 	/** Read the current session's routed `{provider, model}` (undefined outside sessions). */
+	const initiatingSession = () => ctx.get("agents")?.currentInitiator?.()?.session;
+	const liveRoute = () => initiatingSession()?.requestContext?.();
 	const currentRouted = () => {
 		try {
-			return ctx.get("agents")?.currentInitiator?.()?.session?.requestHeader?.()?.config;
+			const session = initiatingSession();
+			return session?.requestContext?.() ?? session?.requestHeader?.()?.config;
 		} catch {
 			return undefined;
 		}
@@ -187,9 +191,23 @@ export function apply(ctx, config = {}) {
 		},
 		async search(request, signal) {
 			const runtime = readRuntime();
-			const plan = planAttempts(runtime.priority, currentRouted(), routes);
+			const routed = currentRouted();
+			const useAccount = config.accountSearch === true && runtime.priority.includes("session") &&
+				(routed?.provider === "deepseek-account" || request.llmProvider === "deepseek-account");
+			if (useAccount && (request.llmProvider !== "deepseek-account" || liveRoute()?.provider !== "deepseek-account")) {
+				throw new Error("session-follow: 搜索请求与当前会话的模型路由不一致，请重试。");
+			}
+			const plan = planAttempts(runtime.priority, routed, routes);
 			const failures = [];
 			for (const attempt of plan) {
+				signal?.throwIfAborted();
+				// Only the live session route can request an account grant. Do not
+				// switch billing on failure or pass the grant to another endpoint.
+				if (useAccount && attempt.key === "session") {
+					const { result, meta } = await searchWithAccount(ctx, request.query, signal, USER_AGENT, liveRoute);
+					recordAudit({ ...meta, query: request.query, fallback: false });
+					return result;
+				}
 				if (!attempt.ok) {
 					failures.push({ key: attempt.key, error: attempt.reason });
 					continue;
@@ -204,6 +222,7 @@ export function apply(ctx, config = {}) {
 					});
 					return result;
 				} catch (error) {
+					signal?.throwIfAborted();
 					failures.push({ key: attempt.key, error: error instanceof Error ? error.message : String(error) });
 				}
 			}
